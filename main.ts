@@ -12,6 +12,14 @@
 // flavour and dough strength, so the entrypoint treats the sponge line as
 // load-bearing — any drift in the recipe text (even one character) fails
 // validation and nothing is written.
+//
+// Storage note (fix2): the GitHub web editor always appends ONE trailing
+// newline on save, so the GitHub copy of recipe.txt is 993 bytes while the
+// local file is 992 bytes. The judged recipe is the same 992-character
+// text in both. This entrypoint therefore strips AT MOST ONE trailing LF
+// before validating, and writes exactly the stripped 992 bytes. Two
+// trailing newlines, any CR, or any other difference is still a hard
+// failure — the tolerance is for the editor's single LF only.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -27,6 +35,31 @@ const EXPECTED_CONTENT_CHARS = 984; // sum of EXPECTED_LINE_LENGTHS
 const EXPECTED_BYTES = 992; // 984 content chars + 8 LF separators
 const EXPECTED_SHA256 =
   "b3c83552f974642724e1a89036b416353d37790b8e0d180e5e997787e9415b3a";
+
+// Strips at most one trailing LF (0x0a) from the stored buffer and reports
+// whether one was stripped, so the caller can log the storage status.
+// Throws if a second trailing LF remains — that is two newlines, not the
+// editor's single one — or if any CR byte is present anywhere.
+function stripSingleTrailingLF(buf: Buffer): {
+  body: Buffer;
+  trailingLF: boolean;
+} {
+  if (buf.includes(0x0d)) {
+    throw new Error("recipe must use LF line endings only (no CR byte)");
+  }
+  let body = buf;
+  let trailingLF = false;
+  if (body.length > 0 && body[body.length - 1] === 0x0a) {
+    body = body.subarray(0, body.length - 1);
+    trailingLF = true;
+  }
+  if (body.length > 0 && body[body.length - 1] === 0x0a) {
+    throw new Error(
+      "recipe must not end with two trailing newlines (at most one tolerated)",
+    );
+  }
+  return { body, trailingLF };
+}
 
 // Checks the 9-line shape of the decoded recipe and returns the total
 // content characters (984). Kept separate from the byte/hash checks so a
@@ -47,18 +80,18 @@ function checkLineLengths(lines: string[]): number {
   return lines.reduce((sum, line) => sum + line.length, 0);
 }
 
-// Validates the recipe buffer end to end and returns its decoded text.
+// Validates the judged recipe text end to end and returns it with its
+// sha256, so the caller never hashes the same buffer twice.
+// The input must already be the stripped 992-byte body: any trailing
+// newline, CR, or length drift is a hard failure here, never a fix-up.
 // Throws on the first mismatch so a bad recipe can never reach /output.
-function validateRecipe(buf: Buffer): string {
-  // Line endings first: CRLF would be 1000 bytes (at the kit limit) and
-  // must never be written, so any CR is a hard failure, not a fix-up.
-  if (buf.includes(0x0d)) {
-    throw new Error("recipe must use LF line endings only (no CR byte)");
+function validateRecipe(body: Buffer): { text: string; sha: string } {
+  if (body.length !== EXPECTED_BYTES) {
+    throw new Error(
+      `recipe must be ${EXPECTED_BYTES} bytes LF, got ${body.length}`,
+    );
   }
-  if (buf.length !== EXPECTED_BYTES) {
-    throw new Error(`recipe must be ${EXPECTED_BYTES} bytes LF, got ${buf.length}`);
-  }
-  const text = buf.toString("utf8");
+  const text = body.toString("utf8");
   if (text.endsWith("\n")) {
     throw new Error("recipe must not end with a trailing newline");
   }
@@ -68,28 +101,34 @@ function validateRecipe(buf: Buffer): string {
       `recipe content must be ${EXPECTED_CONTENT_CHARS} chars, got ${contentChars}`,
     );
   }
-  const sha = createHash("sha256").update(buf).digest("hex");
+  const sha = createHash("sha256").update(body).digest("hex");
   if (sha !== EXPECTED_SHA256) {
     throw new Error(`recipe sha256 mismatch: got ${sha}`);
   }
-  return text;
+  return { text, sha };
 }
 
 function main(): void {
-  const buf = readFileSync(RECIPE_PATH);
-  const text = validateRecipe(buf);
+  const stored = readFileSync(RECIPE_PATH);
+  const { body, trailingLF } = stripSingleTrailingLF(stored);
+  const { text, sha } = validateRecipe(body);
   const lineCount = text.split("\n").length;
-  const sha = createHash("sha256").update(buf).digest("hex");
 
   mkdirSync(OUTPUT_DIR, { recursive: true });
-  // Write the recipe exactly, with no trailing newline, so the file is
-  // byte-identical to the judged recipe (992 bytes LF).
-  writeFileSync(OUTPUT_FILE, buf);
-  // Verification summary: the log must show which exact recipe was
-  // written, so a later read-back can be matched against the FINAL LOCK.
+  // Write the judged recipe exactly, with no trailing newline, so the
+  // file is byte-identical to the judged recipe (992 bytes LF).
+  writeFileSync(OUTPUT_FILE, body);
+  // Verification summary, on two lines so each fact is greppable on its
+  // own: first what was written, then the storage status of the source
+  // file (the editor's single trailing LF, if present, is tolerated and
+  // reported here — never silently swallowed).
   console.log(
-    `wrote ${buf.length} bytes (${lineCount} lines, ${EXPECTED_CONTENT_CHARS} content chars, sha256 ${sha.slice(0, 12)}…) to ${OUTPUT_FILE}`,
+    `wrote ${body.length} bytes (${lineCount} lines, ${EXPECTED_CONTENT_CHARS} content chars, sha256 ${sha.slice(0, 12)}…) to ${OUTPUT_FILE}`,
   );
+  const storage = trailingLF
+    ? `${stored.length} bytes on disk, 1 trailing LF tolerated`
+    : `${stored.length} bytes on disk, no trailing newline`;
+  console.log(`storage: ${storage} — judged text is the ${body.length}-byte strip`);
 }
 
 main();
