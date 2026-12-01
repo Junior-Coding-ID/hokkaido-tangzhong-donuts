@@ -1,44 +1,95 @@
-// Donut Duel entry — Hokkaido Tangzhong Donuts (30 rings).
-// One complete recipe for 1 kg of high-protein flour: exact amounts of
-// flour, yeast, sugar, eggs, milk, butter and salt, kneading / proofing /
-// frying steps with times and temperatures, two glazes, three tips.
-// Writes the locked recipe byte-identical to /output/entry.txt:
-// 9 lines, 992 characters, 999 UTF-8 bytes, no trailing newline.
-import { mkdirSync, writeFileSync } from "node:fs";
+// hokkaido-tangzhong-donuts — make.fun "Donut Duel: The 1 kg High-Protein"
+// Entrypoint: writes the v2 recipe (Sponge Apple & Blueberry Donuts, 9 lines,
+// 992 bytes LF) byte-identical to /output/entry.txt, with no trailing newline.
+//
+// Contract (kit RULES.txt): /output/entry.txt must be UTF-8 text of at most
+// 1000 characters, exactly the submitted recipe, one entry per file.
+// This file is written fresh in-session for v2; it reads recipe.txt from
+// the same directory and validates it before writing.
+//
+// Why a sponge: the recipe pre-ferments 300g flour + 180g milk + 3g yeast
+// for 60-90 minutes before the main mix. That sponge is what develops the
+// flavour and dough strength, so the entrypoint treats the sponge line as
+// load-bearing — any drift in the recipe text (even one character) fails
+// validation and nothing is written.
 
-const OUTPUT_PATH = "/output/entry.txt";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
-// The recipe, exactly as locked. Each line is one string; lines are joined
-// with a single "\n" and no trailing newline is added.
-const LINES: string[] = [
-  "Hokkaido Tangzhong Donuts (30 rings)",
-  "1000g high-protein flour, 540g whole milk, 160g eggs (2 whole, 3 yolks), 110g sugar, 140g soft unsalted butter, 16g salt, 12g instant yeast.",
-  "1. Whisk 60g flour, 300g milk from above 3m to 65°C thick paste; cool 25°C.",
-  "2. Mix paste, 940g flour, 240g milk (20°C), eggs, sugar, yeast 5m; knead salt, butter (3 parts) 10m (20m hand) till stretches thin.",
-  "3. Cover, proof 60m (27°C) to double; press flat, rest 10m to relax gluten.",
-  "4. Roll 1.5cm, cut 8cm rings (3cm holes), 1/parchment square; rest scraps 15m. Cover, proof 45m (27°C); poke rebounds slowly.",
-  "5. Fry 4 in 5cm neutral oil (175°C); tongs-peel paper (15s), 90s/side till golden, flip once, rack-cool.",
-  "Glazes (whisk 160g icing sugar, pinch salt each; dip warm): 1) Brown Butter: 25g (weighed post-brown), 25g warm milk, 5g vanilla. 2) Dark Mocha: 25g cocoa, 65g hot espresso.",
-  "Tips: Reheat oil 175°C/batch (no grease); off oven + mug of hot water (rise); room-temp airtight (soft; cold hardens starch).",
-];
+const RECIPE_PATH = fileURLToPath(new URL("./recipe.txt", import.meta.url));
+const OUTPUT_DIR = "/output";
+const OUTPUT_FILE = `${OUTPUT_DIR}/entry.txt`;
 
-// Join with single newlines: 9 lines, 8 newlines, nothing after the last line.
-const ENTRY = LINES.join("\n");
+// Per-line character counts of the v2 FINAL LOCK, verified by the parent.
+const EXPECTED_LINE_LENGTHS = [31, 155, 82, 157, 105, 101, 170, 97, 86];
+const EXPECTED_CONTENT_CHARS = 984; // sum of EXPECTED_LINE_LENGTHS
+const EXPECTED_BYTES = 992; // 984 content chars + 8 LF separators
+const EXPECTED_SHA256 =
+  "b3c83552f974642724e1a89036b416353d37790b8e0d180e5e997787e9415b3a";
 
-// Gate guards: the sealed scorer accepts 1–1000 characters, not only
-// whitespace. Fail loudly here instead of shipping an invalid entry.
-const charCount = [...ENTRY].length;
-if (charCount < 1 || charCount > 1000) {
-  throw new Error(`entry is ${charCount} characters, outside the 1-1000 gate`);
+// Checks the 9-line shape of the decoded recipe and returns the total
+// content characters (984). Kept separate from the byte/hash checks so a
+// line-shape drift is reported on its own, before any hash comparison.
+function checkLineLengths(lines: string[]): number {
+  if (lines.length !== EXPECTED_LINE_LENGTHS.length) {
+    throw new Error(
+      `recipe must have ${EXPECTED_LINE_LENGTHS.length} lines, got ${lines.length}`,
+    );
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].length !== EXPECTED_LINE_LENGTHS[i]) {
+      throw new Error(
+        `line ${i + 1} must be ${EXPECTED_LINE_LENGTHS[i]} chars, got ${lines[i].length}`,
+      );
+    }
+  }
+  return lines.reduce((sum, line) => sum + line.length, 0);
 }
-if (ENTRY.trim().length === 0) {
-  throw new Error("entry is only whitespace");
-}
-if (ENTRY.endsWith("\n")) {
-  throw new Error("entry must not end with a trailing newline");
+
+// Validates the recipe buffer end to end and returns its decoded text.
+// Throws on the first mismatch so a bad recipe can never reach /output.
+function validateRecipe(buf: Buffer): string {
+  // Line endings first: CRLF would be 1000 bytes (at the kit limit) and
+  // must never be written, so any CR is a hard failure, not a fix-up.
+  if (buf.includes(0x0d)) {
+    throw new Error("recipe must use LF line endings only (no CR byte)");
+  }
+  if (buf.length !== EXPECTED_BYTES) {
+    throw new Error(`recipe must be ${EXPECTED_BYTES} bytes LF, got ${buf.length}`);
+  }
+  const text = buf.toString("utf8");
+  if (text.endsWith("\n")) {
+    throw new Error("recipe must not end with a trailing newline");
+  }
+  const contentChars = checkLineLengths(text.split("\n"));
+  if (contentChars !== EXPECTED_CONTENT_CHARS) {
+    throw new Error(
+      `recipe content must be ${EXPECTED_CONTENT_CHARS} chars, got ${contentChars}`,
+    );
+  }
+  const sha = createHash("sha256").update(buf).digest("hex");
+  if (sha !== EXPECTED_SHA256) {
+    throw new Error(`recipe sha256 mismatch: got ${sha}`);
+  }
+  return text;
 }
 
-// /output is a bind-mount on the grader: never delete it, only create it
-// if missing and write the single file into it.
-mkdirSync("/output", { recursive: true });
-writeFileSync(OUTPUT_PATH, ENTRY, "utf8");
+function main(): void {
+  const buf = readFileSync(RECIPE_PATH);
+  const text = validateRecipe(buf);
+  const lineCount = text.split("\n").length;
+  const sha = createHash("sha256").update(buf).digest("hex");
+
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+  // Write the recipe exactly, with no trailing newline, so the file is
+  // byte-identical to the judged recipe (992 bytes LF).
+  writeFileSync(OUTPUT_FILE, buf);
+  // Verification summary: the log must show which exact recipe was
+  // written, so a later read-back can be matched against the FINAL LOCK.
+  console.log(
+    `wrote ${buf.length} bytes (${lineCount} lines, ${EXPECTED_CONTENT_CHARS} content chars, sha256 ${sha.slice(0, 12)}…) to ${OUTPUT_FILE}`,
+  );
+}
+
+main();
